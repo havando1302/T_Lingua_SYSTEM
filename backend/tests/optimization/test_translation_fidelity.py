@@ -216,3 +216,26 @@ def test_selective_sentence_retry_only_retranslates_failing_segment():
     assert result == "An Nhiên store offers a discount. The inspector confirmed it."
     # Only the failing first sentence was sent for retry, not the clean second sentence.
     assert calls[1] == ("Cửa hàng An Nhiên giảm giá.", True)
+
+
+def test_thousands_separator_and_localized_number_preservation():
+    from app.services.whisper_service import clean_stt_text, _has_foreign_script_hallucination
+
+    assert clean_stt_text("Cửa hàng An Nhiên hôm nay bán được 12.000 đồng.") == (
+        "Cửa hàng An Nhiên hôm nay bán được 12.000 đồng."
+    )
+    assert service._normalize_stt_text("Cửa hàng An Nhiên hôm nay bán được 12. 000 đồng.") == (
+        "Cửa hàng An Nhiên hôm nay bán được 12.000 đồng."
+    )
+    assert "missing_number_or_code" not in service._translation_quality_issues(
+        "Cửa hàng An Nhiên hôm nay bán được 12.000 đồng.",
+        "The An Nhiên store sold 12,000 dong today.",
+        "vie_Latn", "eng_Latn", [],
+    )
+    assert "missing_number_or_code" in service._translation_quality_issues(
+        "Cửa hàng An Nhiên hôm nay bán được 12.000 đồng.",
+        "The An Nhiên store sold 12 dong today.",
+        "vie_Latn", "eng_Latn", [],
+    )
+    assert _has_foreign_script_hallucination("Hún næt rauði rá lann.", "vi") is True
+    assert _has_foreign_script_hallucination("Hôm nay trời rất lạnh.", "vi") is False

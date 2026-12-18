@@ -26,7 +26,8 @@ _REPLACEMENTS = (
     ("tôi rất vui đước", "tôi rất vui được"),
     ("gặp bán", "gặp bạn"),
 
-    # === Sai phụ âm đầu ===
+    # === Sai phụ âm đầu / thanh điệu phổ biến ===
+    ("cựa hàng", "cửa hàng"),
     ("dời sống", "đời sống"),
     ("giáo giục", "giáo dục"),
     ("trương trình", "chương trình"),

@@ -113,6 +113,20 @@ _HALLUCINATION_PATTERNS = re.compile(
 )
 
 
+# Các ký tự ngoại lai không tồn tại trong tiếng Việt chuẩn (như tiếng Iceland æ/ð/þ
+# mà whisper-large-v3-turbo hay ảo giác trên đoạn âm thanh ngắn, hoặc chữ Nga/Trung/Hàn/Ả Rập).
+_FOREIGN_VI_CHARS = re.compile(r"[æÆðÐþÞøØåÅßñÑ¿¡\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]")
+
+
+def _has_foreign_script_hallucination(text: str, lang_code: str) -> bool:
+    """Phát hiện Whisper ảo giác sang chữ cái ngoại lai (ví dụ tiếng Iceland khi nói tiếng Việt)."""
+    if not text:
+        return False
+    if lang_code == "vi":
+        return bool(_FOREIGN_VI_CHARS.search(text))
+    return False
+
+
 def _is_hallucination(text: str) -> bool:
     """Phát hiện các đoạn text do Whisper tự bịa ra (hallucination)."""
     if not text:
@@ -142,9 +156,11 @@ def clean_stt_text(text: str) -> str:
     # Collapse repeated punctuation.
     text = re.sub(r"([,.!?])\1+", r"\1", text)
 
-    # Normalize spacing around punctuation, except decimal commas between digits (e.g. 1,5).
+    # Normalize spacing around punctuation, preserving decimal/thousands separators
+    # between digits (e.g. 1,5 and 12.000 and 3.14).
     text = re.sub(r"(?<!\d)\s*,\s*|\s*,\s*(?!\d)", ", ", text)
-    text = re.sub(r"\s*([.!?])\s*", r"\1 ", text)
+    text = re.sub(r"(?<!\d)\s*\.\s*|\s*\.\s*(?!\d)", ". ", text)
+    text = re.sub(r"\s*([!?])\s*", r"\1 ", text)
     return text.strip()
 
 
@@ -273,6 +289,37 @@ def transcribe_audio(
             filtered_texts = [seg.text.strip() for seg in segments_gen if not _is_hallucination(seg.text.strip())]
 
     text = " ".join(filtered_texts).strip()
+
+    # Nếu Whisper (đặc biệt large-v3-turbo greedy) ảo giác sang ký tự ngoại lai
+    # (như tiếng Iceland "Hún næt rauði rá lann." khi đang nhận diện tiếng Việt),
+    # thử giải mã lại 1 lần với beam rộng hơn + prompt tiếng Việt trước khi bỏ qua.
+    if _has_foreign_script_hallucination(text, lang_code):
+        retry_prompt = base_prompt if not context_prompt else f"{base_prompt} {context_prompt}"
+        if len(retry_prompt) > 400:
+            retry_prompt = retry_prompt[-400:]
+        try:
+            with torch.inference_mode():
+                retry_segs, _ = model.transcribe(
+                    audio,
+                    language=lang_code,
+                    beam_size=max(3, beam_size),
+                    best_of=1,
+                    temperature=temperature,
+                    condition_on_previous_text=False,
+                    vad_filter=False,
+                    initial_prompt=retry_prompt,
+                    without_timestamps=True,
+                    repetition_penalty=1.15,
+                )
+                retry_texts = [
+                    seg.text.strip()
+                    for seg in retry_segs
+                    if not _is_hallucination(seg.text.strip())
+                ]
+            retry_text = " ".join(retry_texts).strip()
+            text = "" if _has_foreign_script_hallucination(retry_text, lang_code) else retry_text
+        except Exception:
+            text = ""
 
     # Làm sạch rác dấu câu từ STT trước khi áp dụng luật domain.
     text = clean_stt_text(text)

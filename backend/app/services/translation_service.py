@@ -80,6 +80,8 @@ def _normalize_stt_text(text: str) -> str:
     if not text:
         return text
     text = re.sub(r"\s+", " ", text)
+    # Rejoin thousands-grouped numbers accidentally split by STT spacing (e.g. "12. 000" -> "12.000").
+    text = re.sub(r"(?<=\d)\.\s+(?=\d{3}(?!\d))", ".", text)
     # Preserve decimal commas (1,5) while cleaning STT punctuation artifacts.
     text = re.sub(r"(?<!\d)\s*,\s*|\s*,\s*(?!\d)", ", ", text)
     text = re.sub(r",\s*,+", ", ", text)
@@ -238,6 +240,25 @@ def _restore_glossary_entities(
     return restored
 
 
+_THOUSANDS_NUMBER = re.compile(r"^([+-]?)(\d{1,3}(?:[.,]\d{3})+)(%?)$")
+_DECIMAL_NUMBER = re.compile(r"^([+-]?\d+),(\d+%?)$")
+
+
+def _normalize_entity_token(value: str) -> str:
+    """Normalize localized numeric separators (12.000 <-> 12,000 <-> 12000; 1,5 <-> 1.5)
+    while keeping signs, percentages, times (08:30), versions (3.1), and codes (C34) exact.
+    """
+    folded = value.casefold()
+    thousands = _THOUSANDS_NUMBER.match(folded)
+    if thousands:
+        sign, digits, suffix = thousands.groups()
+        return sign + digits.replace(".", "").replace(",", "") + suffix
+    decimal = _DECIMAL_NUMBER.match(folded)
+    if decimal:
+        return f"{decimal.group(1)}.{decimal.group(2)}"
+    return folded
+
+
 def _translation_quality_issues(
     source_text: str,
     translated_text: str,
@@ -248,8 +269,8 @@ def _translation_quality_issues(
 ) -> list[str]:
     """Return deterministic high-risk losses suitable for retry/audit."""
     issues: list[str] = []
-    expected_entities = Counter(value.casefold() for value in _PROTECTED_ENTITY.findall(source_text))
-    actual_entities = Counter(value.casefold() for value in _PROTECTED_ENTITY.findall(translated_text))
+    expected_entities = Counter(_normalize_entity_token(value) for value in _PROTECTED_ENTITY.findall(source_text))
+    actual_entities = Counter(_normalize_entity_token(value) for value in _PROTECTED_ENTITY.findall(translated_text))
     if expected_entities - actual_entities:
         issues.append("missing_number_or_code")
     explicit = explicit_glossary_sources or set()
