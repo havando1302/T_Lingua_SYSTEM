@@ -2,8 +2,11 @@
 import re
 import threading
 import time
+import unicodedata
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 import torch
@@ -31,12 +34,39 @@ _PLACEHOLDER_PREFIX = "ZXQTLENTITY"
 _GLOSSARY_PLACEHOLDER_PREFIX = "ZXQTLGLOSSARY"
 _UNRESOLVED_PLACEHOLDER = INTERNAL_PLACEHOLDER
 _NEGATION_PATTERNS = {
-    "vie_Latn": re.compile(r"(?<!\w)(?:không|chưa|chẳng|chả|đừng)(?!\w)", re.IGNORECASE),
+    "vie_Latn": re.compile(r"(?<!\w)(?:không|chưa|chẳng|chả|đừng|chớ|khỏi)(?!\w)", re.IGNORECASE),
     "eng_Latn": re.compile(
-        r"(?<!\w)(?:not|no|never|without|cannot|\w+n['’]t)(?!\w)",
+        r"(?<!\w)(?:not|no|never|without|cannot|nobody|nothing|none|neither|nor|nowhere|unable|impossible|\w+n['’]t)(?!\w)",
         re.IGNORECASE,
     ),
 }
+# Vietnamese compound nouns containing "không" that are not negations.
+_VI_NON_NEGATION_KHONG = re.compile(
+    r"(?<!\w)(?:không\s+(?:khí|gian|quân|phận|lưu|trung|ảnh)|(?:hàng|chân)\s+không)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _fold_vietnamese_ascii(text: str) -> str:
+    """Fold Vietnamese diacritics to plain ASCII for proper-name presence checks."""
+    folded = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", folded)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn").casefold()
+
+
+def _name_present_in_translation(name: str, translated_text: str) -> bool:
+    """Accept exact, diacritic-folded, or fused exonym forms of an auto-detected name."""
+    if name.casefold() in translated_text.casefold():
+        return True
+    folded_name = re.sub(r"\s+", " ", _fold_vietnamese_ascii(name)).strip()
+    folded_target = re.sub(r"\s+", " ", _fold_vietnamese_ascii(translated_text)).strip()
+    if not folded_name:
+        return True
+    if folded_name in folded_target:
+        return True
+    # Match fused English exonyms such as "Việt Nam" -> "Vietnam", "Hà Nội" -> "Hanoi", "Mê Kông" -> "Mekong".
+    compact_name = folded_name.replace(" ", "")
+    return len(compact_name) >= 4 and compact_name in folded_target.replace(" ", "")
 
 
 def _get_nllb() -> Tuple[Any, Any]:
@@ -99,30 +129,65 @@ def _tolerant_marker_pattern(marker: str) -> str:
     return r"[\s._-]*".join(re.escape(char) for char in marker)
 
 
+@lru_cache(maxsize=64)
+def _compile_glossary_pattern(terms: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(
+        r"(?<!\w)(?:" + "|".join(re.escape(term) for term in terms) + r")(?!\w)",
+        re.IGNORECASE,
+    )
+
+
 def _protect_glossary_entities(
     text: str,
-    glossary_entries: list[dict[str, str | None]],
+    glossary_entries: Sequence[Mapping[str, str | None]],
 ) -> tuple[str, list[tuple[str, str, str]]]:
     """Replace approved terms with placeholders carrying canonical targets."""
-    protected: list[tuple[str, str, str]] = []
-    updated = text
+    if not glossary_entries:
+        return text, []
     entries = sorted(
         glossary_entries,
         key=lambda row: len(str(row.get("source_text") or "")),
         reverse=True,
     )
+    term_map: dict[str, tuple[str, str]] = {}
+    ordered_terms: list[str] = []
     for row in entries:
         source = str(row.get("source_text") or "").strip()
         target = str(row.get("translated_text") or "").strip()
         if not is_glossary_term(source) or not target or has_internal_placeholder(target):
             continue
-        pattern = re.compile(rf"(?<!\w){re.escape(source)}(?!\w)", re.IGNORECASE)
-        if not pattern.search(updated):
-            continue
-        marker = f"{_GLOSSARY_PLACEHOLDER_PREFIX}{len(protected)}Q"
-        updated = pattern.sub(marker, updated)
-        protected.append((marker, source, target))
+        key = source.casefold()
+        if key not in term_map:
+            term_map[key] = (source, target)
+            ordered_terms.append(source)
+    if not ordered_terms:
+        return text, []
+    pattern = _compile_glossary_pattern(tuple(ordered_terms))
+    protected: list[tuple[str, str, str]] = []
+    assigned: dict[str, str] = {}
+
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(0).casefold()
+        marker = assigned.get(key)
+        if marker is None:
+            source, target = term_map[key]
+            marker = f"{_GLOSSARY_PLACEHOLDER_PREFIX}{len(protected)}Q"
+            assigned[key] = marker
+            protected.append((marker, source, target))
+        return marker
+
+    updated = pattern.sub(replace, text)
     return updated, protected
+
+
+_VI_SENTENCE_START_COMMON = frozenset({
+    "đội", "nhóm", "ban", "bộ", "sở", "phòng", "khoa", "viện", "công", "hãng",
+    "hội", "đoàn", "tổ", "khu", "tòa", "toà", "tầng", "nhà", "cửa", "quán",
+    "tiệm", "chợ", "cảng", "ga", "bến", "sân", "đường", "phố", "ngõ", "hẻm",
+    "quận", "huyện", "tỉnh", "xã", "phường", "làng", "thôn", "ấp", "sông",
+    "hồ", "biển", "đảo", "núi", "đồi", "vườn", "rừng", "cầu", "anh", "chị",
+    "ông", "bà", "cô", "chú", "bác", "em", "bạn", "tôi", "chúng", "người",
+})
 
 
 def _vietnamese_proper_names(text: str, source_lang: str) -> list[dict[str, str]]:
@@ -145,6 +210,13 @@ def _vietnamese_proper_names(text: str, source_lang: str) -> list[dict[str, str]
             groups.append([token])
     names = []
     for group in groups:
+        # At sentence boundaries, drop a leading common Vietnamese noun/pronoun
+        # (e.g. "Đội Mê Kông" -> "Mê Kông", "Tỉnh Phú Yên" -> "Phú Yên") so
+        # only the actual proper name is required in the translation.
+        prefix = text[:group[0].start()].rstrip()
+        at_sentence_start = not prefix or prefix[-1] in ".!?"
+        if at_sentence_start and len(group) >= 3 and group[0].group().casefold() in _VI_SENTENCE_START_COMMON:
+            group = group[1:]
         if not 2 <= len(group) <= 6:
             continue
         name = text[group[0].start():group[-1].end()]
@@ -153,12 +225,14 @@ def _vietnamese_proper_names(text: str, source_lang: str) -> list[dict[str, str]
 
 
 def _restore_glossary_entities(
-    translated: str, protected: list[tuple[str, str, str]],
+    translated: str, protected: list[tuple[str, str, str]], *, strip_quotes: bool = False,
 ) -> str:
     restored = translated
     for marker, _source, target in protected:
+        core = _tolerant_marker_pattern(marker)
+        pattern = rf'(?:["“\']\s*{core}\s*["”\']|{core})' if strip_quotes else core
         restored = re.sub(
-            _tolerant_marker_pattern(marker), lambda _match: target,
+            pattern, lambda _match: target,
             restored, flags=re.IGNORECASE,
         )
     return restored
@@ -170,6 +244,7 @@ def _translation_quality_issues(
     source_lang: str,
     target_lang: str,
     glossary_entities: list[tuple[str, str, str]],
+    *, explicit_glossary_sources: set[str] | None = None,
 ) -> list[str]:
     """Return deterministic high-risk losses suitable for retry/audit."""
     issues: list[str] = []
@@ -177,15 +252,34 @@ def _translation_quality_issues(
     actual_entities = Counter(value.casefold() for value in _PROTECTED_ENTITY.findall(translated_text))
     if expected_entities - actual_entities:
         issues.append("missing_number_or_code")
-    for _marker, _source, target in glossary_entities:
-        if target.casefold() not in translated_text.casefold():
+    explicit = explicit_glossary_sources or set()
+    translated_cf = translated_text.casefold()
+    for _marker, source_term, target in glossary_entities:
+        is_auto_name = (
+            source_term == target
+            and source_term.casefold() not in explicit
+        )
+        if is_auto_name:
+            if not _name_present_in_translation(target, translated_text):
+                issues.append("missing_glossary_term")
+                break
+        elif target.casefold() not in translated_cf:
             issues.append("missing_glossary_term")
             break
-    negation_matches = list(_NEGATION_PATTERNS.get(source_lang, re.compile(r"$^")).finditer(source_text))
+    negation_source = _VI_NON_NEGATION_KHONG.sub(" ", source_text) if source_lang == "vie_Latn" else source_text
+    negation_matches = list(_NEGATION_PATTERNS.get(source_lang, re.compile(r"$^")).finditer(negation_source))
     if source_lang == "vie_Latn":
-        # Final "... chưa?" asks "... yet?"; it does not require English "not".
-        negation_matches = [match for match in negation_matches
-                            if not (match.group().casefold() == "chưa" and not source_text[match.end():].strip(" .!?"))]
+        # Final "... chưa?" asks "... yet?" and final "... không?" asks a yes/no
+        # question; neither requires English "not".
+        def _is_interrogative_particle(match: re.Match[str]) -> bool:
+            word = match.group().casefold()
+            tail = negation_source[match.end():].strip()
+            if word == "chưa" and not tail.strip(" .!?"):
+                return True
+            if word == "không" and tail.startswith("?") and not tail.strip(" .!?"):
+                return True
+            return False
+        negation_matches = [match for match in negation_matches if not _is_interrogative_particle(match)]
     source_has_negation = bool(negation_matches)
     target_has_negation = bool(
         _NEGATION_PATTERNS.get(target_lang, re.compile(r"$^")).search(translated_text)
@@ -260,7 +354,19 @@ def _translate_nllb_candidate(
         )
         # Natural encoder input preserves subjects, predicates and grammar.
         # Arbitrary ASCII markers can be dropped or translated as ordinary words.
+        quoted_markers = False
         if mask_terms:
+            if glossary_entities and hasattr(model, "forward"):
+                # Framing glossary/name markers in quotation marks signals a
+                # proper-noun modifier to NLLB's encoder so surrounding syntax
+                # (e.g. "The X store is offering...") stays grammatical.
+                for marker, _source, _target in glossary_entities:
+                    protected_text = re.sub(
+                        rf'(?<!["“]){re.escape(marker)}(?!["”])',
+                        f'"{marker}"',
+                        protected_text,
+                    )
+                quoted_markers = True
             if mask_numbers:
                 protected_text, protected_entities = _protect_translation_entities(protected_text)
             else:
@@ -285,6 +391,8 @@ def _translate_nllb_candidate(
                       and getattr(settings, "TRANSLATION_FIDELITY_RERANK", True)
                       and hasattr(model, "forward") and hasattr(tokenizer, "tgt_lang"))
             generation_options = {"length_penalty": getattr(settings, "TRANSLATION_LENGTH_PENALTY", 1.2)}
+            if beam_size > 1:
+                generation_options["early_stopping"] = True
             if rerank:
                 generation_options.update(num_return_sequences=min(3, beam_size),
                                           return_dict_in_generate=True, output_scores=True)
@@ -299,18 +407,53 @@ def _translate_nllb_candidate(
                     **generation_options,
                 )
             if rerank:
-                from app.services.translation_fidelity import reverse_source_scores, select_faithful_candidate
+                from app.services.translation_fidelity import (
+                    eligible_rerank_indices, reverse_source_scores_batch, select_faithful_candidate,
+                )
                 count = min(3, beam_size)
                 decoded_all = tokenizer.batch_decode(translated_tokens.sequences, skip_special_tokens=True)
                 forward = translated_tokens.sequences_scores.float().cpu().tolist()
                 del translated_tokens
-                decoded = []
+                # Collect eligible (segment, candidate) pairs across the whole batch
+                # so reverse scoring runs in a single batched GPU pass instead of 1 per sentence.
+                seg_meta = []
+                batch_pairs: list[tuple[str, str]] = []
                 for index, segment in enumerate(batch):
                     candidates = decoded_all[index * count:(index + 1) * count]
-                    risks = [_quality_risk(_translation_quality_issues(segment, value, source_lang, target_lang, []))
-                             for value in candidates]
-                    reverse = reverse_source_scores(model, tokenizer, segment, candidates, source_lang, target_lang, DEVICE)
-                    chosen = select_faithful_candidate(candidates, forward[index * count:(index + 1) * count], reverse, risks)
+                    seg_cf = segment.casefold()
+                    seg_entities = [item for item in glossary_entities if item[1].casefold() in seg_cf]
+                    risks = [
+                        _quality_risk(_translation_quality_issues(
+                            segment, value, source_lang, target_lang, seg_entities,
+                            explicit_glossary_sources=approved_sources,
+                        ))
+                        for value in candidates
+                    ]
+                    seg_forward = forward[index * count:(index + 1) * count]
+                    baseline, contenders = eligible_rerank_indices(candidates, seg_forward, risks)
+                    pair_start = len(batch_pairs)
+                    scored_indices: list[int] = []
+                    if contenders:
+                        scored_indices = [baseline, *contenders]
+                        for cand_idx in scored_indices:
+                            batch_pairs.append((segment, candidates[cand_idx]))
+                    seg_meta.append((segment, candidates, seg_forward, risks, baseline, scored_indices, pair_start))
+
+                all_reverse = (
+                    reverse_source_scores_batch(
+                        model, tokenizer, batch_pairs, source_lang, target_lang, DEVICE,
+                    )
+                    if batch_pairs else []
+                )
+                decoded = []
+                for segment, candidates, seg_forward, risks, baseline, scored_indices, pair_start in seg_meta:
+                    if scored_indices and len(all_reverse) == len(batch_pairs):
+                        reverse = [float("-inf")] * len(candidates)
+                        for offset, cand_idx in enumerate(scored_indices):
+                            reverse[cand_idx] = all_reverse[pair_start + offset]
+                        chosen = select_faithful_candidate(candidates, seg_forward, reverse, risks)
+                    else:
+                        chosen = baseline
                     selected = candidates[chosen]
                     if source_lang == "vie_Latn" and target_lang == "eng_Latn":
                         selected = _repair_vietnamese_fragment(
@@ -324,7 +467,7 @@ def _translate_nllb_candidate(
             raise RuntimeError("NLLB returned an incomplete sentence batch")
         restored = " ".join(translated_segments)
         if mask_terms:
-            restored = _restore_glossary_entities(restored, glossary_entities)
+            restored = _restore_glossary_entities(restored, glossary_entities, strip_quotes=quoted_markers)
             restored = _restore_translation_entities(restored, protected_entities)
             if (protected_entities or glossary_entities) and re.search(r"\bQ\b", restored) and not re.search(r"\bQ\b", text):
                 raise RuntimeError("NLLB returned a fragment of an internal placeholder")
@@ -343,26 +486,76 @@ def _translate_nllb_with_quality(
     glossary_entries: list[dict[str, str | None]] | None = None,
 ) -> tuple[str, list[str], bool]:
     glossary_entries = glossary_entries or []
+    explicit_sources = {str(row.get("source_text") or "").strip().casefold() for row in glossary_entries}
     first, entities = _translate_nllb_candidate(
         text, source_lang, target_lang, glossary_entries, settings.TRANSLATION_BEAM_SIZE,
     )
     first_issues = _translation_quality_issues(
         text, first, source_lang, target_lang, entities,
+        explicit_glossary_sources=explicit_sources,
     )
     retry_beam = getattr(settings, "TRANSLATION_RETRY_BEAM_SIZE", 3)
     if not first_issues:
         return first, first_issues, False
-    try:
-        retry, retry_entities = _translate_nllb_candidate(
-            text, source_lang, target_lang, glossary_entries, max(retry_beam, settings.TRANSLATION_BEAM_SIZE),
-            protect_names=True, mask_terms=True, mask_numbers="missing_number_or_code" in first_issues,
-        )
-    except RuntimeError:
-        if "unresolved_placeholder" in first_issues or "missing_number_or_code" in first_issues:
-            raise
-        return first, [*first_issues, "constraint_retry_failed"], True
+    # Selective sentence-level retry: on multi-sentence inputs, only re-decode
+    # the specific sentence(s) that failed quality checks instead of the whole turn.
+    source_segments = _split_translation_segments(text)
+    first_segments = _split_translation_segments(first)
+    if len(source_segments) > 1 and len(first_segments) == len(source_segments):
+        failing_indices = []
+        for idx, (src_seg, tgt_seg) in enumerate(zip(source_segments, first_segments)):
+            seg_cf = src_seg.casefold()
+            seg_entities = [item for item in entities if item[1].casefold() in seg_cf]
+            seg_issues = _translation_quality_issues(
+                src_seg, tgt_seg, source_lang, target_lang, seg_entities,
+                explicit_glossary_sources=explicit_sources,
+            )
+            if seg_issues:
+                failing_indices.append((idx, src_seg, seg_issues))
+        if failing_indices and len(failing_indices) < len(source_segments):
+            merged_segments = list(first_segments)
+            try:
+                for idx, src_seg, seg_issues in failing_indices:
+                    seg_retry, _ = _translate_nllb_candidate(
+                        src_seg, source_lang, target_lang, glossary_entries,
+                        max(retry_beam, settings.TRANSLATION_BEAM_SIZE),
+                        protect_names=True, mask_terms=True,
+                        mask_numbers="missing_number_or_code" in seg_issues,
+                    )
+                    merged_segments[idx] = seg_retry
+                retry = " ".join(merged_segments)
+                retry_entities = entities
+            except RuntimeError:
+                if "unresolved_placeholder" in first_issues or "missing_number_or_code" in first_issues:
+                    raise
+                return first, [*first_issues, "constraint_retry_failed"], True
+        else:
+            try:
+                retry, retry_entities = _translate_nllb_candidate(
+                    text, source_lang, target_lang, glossary_entries,
+                    max(retry_beam, settings.TRANSLATION_BEAM_SIZE),
+                    protect_names=True, mask_terms=True,
+                    mask_numbers="missing_number_or_code" in first_issues,
+                )
+            except RuntimeError:
+                if "unresolved_placeholder" in first_issues or "missing_number_or_code" in first_issues:
+                    raise
+                return first, [*first_issues, "constraint_retry_failed"], True
+    else:
+        try:
+            retry, retry_entities = _translate_nllb_candidate(
+                text, source_lang, target_lang, glossary_entries,
+                max(retry_beam, settings.TRANSLATION_BEAM_SIZE),
+                protect_names=True, mask_terms=True,
+                mask_numbers="missing_number_or_code" in first_issues,
+            )
+        except RuntimeError:
+            if "unresolved_placeholder" in first_issues or "missing_number_or_code" in first_issues:
+                raise
+            return first, [*first_issues, "constraint_retry_failed"], True
     retry_issues = _translation_quality_issues(
         text, retry, source_lang, target_lang, retry_entities,
+        explicit_glossary_sources=explicit_sources,
     )
     if _quality_risk(retry_issues) < _quality_risk(first_issues):
         selected, selected_issues = retry, retry_issues
@@ -417,6 +610,8 @@ def translate_text(
                     "source": "cache", "translation_policy": TRANSLATION_POLICY_VERSION}
 
     translated = repository.lookup(text, client_id, resolved_source, resolved_target) if client_id else None
+    quality_warnings: list[str] = []
+    quality_retried: bool = False
     if translated is None or has_internal_placeholder(translated):
         translated = repository.lookup(text, "global:approved", resolved_source, resolved_target)
     if translated is not None and has_internal_placeholder(translated):

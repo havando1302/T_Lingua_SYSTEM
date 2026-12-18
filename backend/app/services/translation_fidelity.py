@@ -4,12 +4,11 @@ import re
 from collections import Counter
 
 
-def select_faithful_candidate(candidates, forward_scores, reverse_scores, risks, *, margin=0.50):
-    """Never trade a protected fact for a better language-model score.
+def eligible_rerank_indices(candidates, forward_scores, risks):
+    """Return (baseline, contenders) that can legally win reverse reranking.
 
-    Keep the forward winner unless reverse likelihood improves strongly;
-    disallow further shortening as an omission remedy. Scores are model
-    likelihoods, not calibrated confidence or guarantees of correctness.
+    When contenders is empty, select_faithful_candidate is guaranteed to keep
+    baseline, so callers can skip reverse_source_scores completely.
     """
     if not candidates:
         raise ValueError("No translation candidates")
@@ -18,12 +17,30 @@ def select_faithful_candidate(candidates, forward_scores, reverse_scores, risks,
     if not eligible:
         raise RuntimeError("NLLB returned empty candidates")
     baseline = max(eligible, key=lambda i: forward_scores[i])
-    if len(reverse_scores) != len(candidates) or not math.isfinite(reverse_scores[baseline]):
+    baseline_words = len(candidates[baseline].split())
+    baseline_bag = Counter(re.findall(r"\w+", candidates[baseline].casefold()))
+    contenders = [
+        i for i in eligible
+        if i != baseline
+        and len(candidates[i].split()) >= baseline_words
+        and forward_scores[i] >= forward_scores[baseline] - 0.3
+        and Counter(re.findall(r"\w+", candidates[i].casefold())) != baseline_bag
+    ]
+    return baseline, contenders
+
+
+def select_faithful_candidate(candidates, forward_scores, reverse_scores, risks, *, margin=0.50):
+    """Never trade a protected fact for a better language-model score.
+
+    Keep the forward winner unless reverse likelihood improves strongly;
+    disallow further shortening as an omission remedy. Scores are model
+    likelihoods, not calibrated confidence or guarantees of correctness.
+    """
+    baseline, contenders = eligible_rerank_indices(candidates, forward_scores, risks)
+    if not contenders or len(reverse_scores) != len(candidates) or not math.isfinite(reverse_scores[baseline]):
         return baseline
-    choices = [i for i in eligible
+    choices = [i for i in contenders
                if math.isfinite(reverse_scores[i])
-               and len(candidates[i].split()) >= len(candidates[baseline].split())
-               and forward_scores[i] >= forward_scores[baseline] - 0.3
                and reverse_scores[i] >= reverse_scores[baseline] + margin]
     return max(choices, key=lambda i: forward_scores[i] + reverse_scores[i]) if choices else baseline
 
@@ -77,40 +94,46 @@ def select_fragment_repair(candidates, reverse_scores, risks, *, margin=0.35):
     return max(eligible, key=lambda i: (len(candidates[i].split()), reverse_scores[i])) if eligible else 0
 
 
-def reverse_source_scores(model, tokenizer, source, candidates, source_lang, target_lang, device):
-    """Score p(original source | candidate) in small teacher-forced batches.
+def reverse_source_scores_batch(model, tokenizer, pairs, source_lang, target_lang, device):
+    """Score p(source_i | candidate_i) across multiple segments in batched GPU passes.
 
-    Caller holds the shared inference/tokenizer lock. No reference translation
-    or training data is consulted, and no second model is loaded.
+    ``pairs`` is a sequence of ``(source, candidate)`` tuples. Caller holds the
+    shared inference/tokenizer lock.
     """
     import torch
-    bags = [Counter(re.findall(r"\w+", value.casefold())) for value in candidates]
-    if bags and all(bag == bags[0] for bag in bags[1:]):
-        return []  # Punctuation/word-order variants contain the same vocabulary.
+    if not pairs:
+        return []
     previous_source = tokenizer.src_lang
     previous_target = getattr(tokenizer, "tgt_lang", None)
     result = []
     try:
         tokenizer.src_lang, tokenizer.tgt_lang = target_lang, source_lang
-        for start in range(0, len(candidates), 2):
-            batch = candidates[start:start + 2]
-            inputs = tokenizer(batch, text_target=[source] * len(batch), padding=True,
+        max_words = max(
+            max(len(src.split()), len(cand.split()))
+            for src, cand in pairs
+        )
+        # Keep teacher-forced vocab logits bounded on 6 GB GPUs while batching
+        # across sentences to eliminate per-sentence GPU launch overhead.
+        batch_size = 6 if max_words <= 36 else 3 if max_words <= 56 else 2
+        special = None
+        for start in range(0, len(pairs), batch_size):
+            chunk = pairs[start:start + batch_size]
+            cands = [cand for _src, cand in chunk]
+            srcs = [src for src, _cand in chunk]
+            inputs = tokenizer(cands, text_target=srcs, padding=True,
                                truncation=False, return_tensors="pt").to(device)
             labels = inputs.pop("labels")
             if labels.shape[-1] > 128 or inputs["input_ids"].shape[-1] > 256:
                 return []  # Bound teacher-forced vocabulary logits on small GPUs.
-            special = torch.tensor(tokenizer.all_special_ids, device=labels.device)
+            if special is None or special.device != labels.device:
+                special = torch.tensor(tokenizer.all_special_ids, device=labels.device)
             valid = ~torch.isin(labels, special)
-            # Retain language/EOS tokens in the teacher-forcing context; only
-            # exclude them from the scored loss, never from decoder inputs.
             decoder_inputs = labels.new_full(labels.shape, model.config.pad_token_id)
             decoder_inputs[:, 0] = model.config.decoder_start_token_id
             decoder_inputs[:, 1:] = labels[:, :-1]
             decoder_inputs.masked_fill_(decoder_inputs == -100, model.config.pad_token_id)
             labels = labels.masked_fill(~valid, -100)
             with torch.inference_mode():
-                # Avoid computing vocabulary cross-entropy twice inside HF and
-                # here; only this per-example loss is needed for selection.
                 logits = model(**inputs, decoder_input_ids=decoder_inputs, use_cache=False).logits
                 losses = torch.nn.functional.cross_entropy(logits.float().transpose(1, 2), labels,
                                                           ignore_index=-100, reduction="none")
@@ -120,3 +143,18 @@ def reverse_source_scores(model, tokenizer, source, candidates, source_lang, tar
     finally:
         tokenizer.src_lang = previous_source
         tokenizer.tgt_lang = previous_target
+
+
+def reverse_source_scores(model, tokenizer, source, candidates, source_lang, target_lang, device):
+    """Score p(original source | candidate) in small teacher-forced batches.
+
+    Caller holds the shared inference/tokenizer lock. No reference translation
+    or training data is consulted, and no second model is loaded.
+    """
+    bags = [Counter(re.findall(r"\w+", value.casefold())) for value in candidates]
+    if bags and all(bag == bags[0] for bag in bags[1:]):
+        return []  # Punctuation/word-order variants contain the same vocabulary.
+    return reverse_source_scores_batch(
+        model, tokenizer, [(source, cand) for cand in candidates],
+        source_lang, target_lang, device,
+    )

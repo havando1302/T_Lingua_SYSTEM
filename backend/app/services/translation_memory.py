@@ -243,9 +243,12 @@ def lookup_fuzzy(
                 return translated
             if abs(len(candidate) - len(source)) > max(4, int(len(source) * 0.2)):
                 continue
+            matcher = SequenceMatcher(None, source, candidate, autojunk=False)
+            if matcher.real_quick_ratio() < threshold or matcher.quick_ratio() < threshold:
+                continue
             if not _fuzzy_semantics_compatible(source, candidate, pair[0]):
                 continue
-            score = SequenceMatcher(None, source, candidate, autojunk=False).ratio()
+            score = matcher.ratio()
             if score >= threshold:
                 candidates.append((score, translated))
     if not candidates:
@@ -464,7 +467,8 @@ class DatabaseTranslationMemoryRepository(ITranslationMemoryRepository):
         from app.db.models import TranslationMemoryEntry
         session = SessionLocal()
         bind = session.get_bind()
-        if bind.dialect.name == "sqlite" and (bind.url.database is None or bind.url.database == ":memory:"):
+        bind_url = getattr(bind, "url", None)
+        if bind.dialect.name == "sqlite" and (bind_url is None or bind_url.database is None or bind_url.database == ":memory:"):
             TranslationMemoryEntry.__table__.create(bind=bind, checkfirst=True)
         return session, True
 
@@ -517,27 +521,53 @@ class DatabaseTranslationMemoryRepository(ITranslationMemoryRepository):
         if not 0.8 <= threshold <= 1.0 or not 0.0 <= ambiguity_margin <= 0.2:
             raise ValueError("Invalid fuzzy matching threshold")
         pair = _pair(source_lang, target_lang)
+        from sqlalchemy import func, or_, and_
         from app.db.models import TranslationMemoryEntry
         session, owned = self._session(db)
         try:
-            rows = session.query(TranslationMemoryEntry).filter(
+            src_len = len(source)
+            # Tight mathematical length window implied by SequenceMatcher.ratio() >= threshold,
+            # intersected with the existing conservative 20% window.
+            max_delta = min(
+                max(4, int(src_len * 0.2)),
+                int(src_len * (2.0 - threshold) / threshold) - src_len + 1,
+            )
+            min_len = max(1, src_len - max_delta)
+            max_len = src_len + max_delta
+            query = session.query(
+                TranslationMemoryEntry.source_text_normalized,
+                TranslationMemoryEntry.translated_text,
+            ).filter(
                 TranslationMemoryEntry.owner_id == client_id,
                 TranslationMemoryEntry.norm_version == 1,
-            ).all()
+                func.length(TranslationMemoryEntry.source_text_normalized).between(min_len, max_len),
+            )
+            if pair != ("", ""):
+                query = query.filter(
+                    or_(
+                        and_(
+                            TranslationMemoryEntry.source_lang == pair[0],
+                            TranslationMemoryEntry.target_lang == pair[1],
+                        ),
+                        and_(
+                            TranslationMemoryEntry.source_lang == "",
+                            TranslationMemoryEntry.target_lang == "",
+                        ),
+                    )
+                )
+            rows = query.all()
             candidates: list[tuple[float, str]] = []
-            for row in rows:
-                if pair != ("", "") and (row.source_lang, row.target_lang) not in (pair, ("", "")):
-                    continue
-                candidate = row.source_text_normalized
+            for candidate, translated in rows:
                 if candidate == source:
-                    return row.translated_text
-                if abs(len(candidate) - len(source)) > max(4, int(len(source) * 0.2)):
+                    return translated
+                matcher = SequenceMatcher(None, source, candidate, autojunk=False)
+                if matcher.real_quick_ratio() < threshold or matcher.quick_ratio() < threshold:
                     continue
                 if not _fuzzy_semantics_compatible(source, candidate, pair[0]):
                     continue
-                score = SequenceMatcher(None, source, candidate, autojunk=False).ratio()
+                score = matcher.ratio()
                 if score >= threshold:
-                    candidates.append((score, row.translated_text))
+                    candidates.append((score, translated))
             if not candidates:
                 return None
             candidates.sort(key=lambda item: item[0], reverse=True)
@@ -549,7 +579,7 @@ class DatabaseTranslationMemoryRepository(ITranslationMemoryRepository):
 
     def add_many(self, entries: list[dict], client_id: str = "default", *, volatile: bool = False,
                  source_lang: Optional[str] = None, target_lang: Optional[str] = None,
-                 max_entries: Optional[int] = None, db=None) -> int:
+                 max_entries: Optional[int] = None, db=None, **_kwargs) -> int:
         _owner(client_id)
         if volatile or self._is_guest(client_id):
             return add_many(entries, client_id, volatile=volatile, source_lang=source_lang,
@@ -670,7 +700,7 @@ class DatabaseTranslationMemoryRepository(ITranslationMemoryRepository):
                 session.close()
             raise
 
-    def get_entries(self, client_id: str = "default", *, db=None) -> list[dict]:
+    def get_entries(self, client_id: str = "default", *, db=None, **_kwargs) -> list[dict]:
         if self._is_guest(client_id):
             return get_entries(client_id)
         from app.db.models import TranslationMemoryEntry

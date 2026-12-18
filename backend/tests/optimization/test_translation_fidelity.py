@@ -2,8 +2,8 @@
 from unittest.mock import patch
 import torch
 from app.services.translation_fidelity import (
-    looks_like_english_fragment, reverse_source_scores, select_faithful_candidate,
-    select_fragment_repair, vietnamese_aspect_variants,
+    eligible_rerank_indices, looks_like_english_fragment, reverse_source_scores,
+    select_faithful_candidate, select_fragment_repair, vietnamese_aspect_variants,
 )
 from app.services import translation_service as service
 
@@ -128,3 +128,91 @@ def test_final_chua_question_does_not_demand_an_english_negation():
     assert "missing_negation" in service._translation_quality_issues(
         "Bạn chưa uống thuốc.", "You took the medicine.", "vie_Latn", "eng_Latn", [],
     )
+
+
+def test_vietnamese_yes_no_questions_and_khong_compounds_do_not_false_trigger_negation():
+    for src, tgt in [
+        ("Bạn có khỏe không?", "How are you?"),
+        ("Bạn có thích cà phê không?", "Do you like coffee?"),
+        ("Chất lượng không khí hôm nay rất tốt.", "Air quality today is very good."),
+        ("Ngành hàng không đang phục hồi.", "The aviation industry is recovering."),
+        ("Không gian làm việc rất yên tĩnh.", "The workspace is very quiet."),
+        ("Không có gì.", "Nothing."),
+        ("Không ai biết.", "Nobody knows."),
+    ]:
+        assert "missing_negation" not in service._translation_quality_issues(
+            src, tgt, "vie_Latn", "eng_Latn", [],
+        ), f"Unexpected missing_negation for {src!r} -> {tgt!r}"
+
+
+def test_auto_detected_vietnamese_names_accept_folded_exonyms_while_catching_omissions():
+    assert [row["source_text"] for row in service._vietnamese_proper_names("Đội Mê Kông ghi ba bàn.", "vie_Latn")] == ["Mê Kông"]
+    assert [row["source_text"] for row in service._vietnamese_proper_names("Tỉnh Phú Yên có biển đẹp.", "vie_Latn")] == ["Phú Yên"]
+    entities = [("ZXQTLGLOSSARY0Q", "Mê Kông", "Mê Kông")]
+    assert "missing_glossary_term" not in service._translation_quality_issues(
+        "Đội Mê Kông ghi ba bàn.", "The Mekong team scored three goals.",
+        "vie_Latn", "eng_Latn", entities, explicit_glossary_sources=set(),
+    )
+    assert "missing_glossary_term" in service._translation_quality_issues(
+        "Đội Mê Kông ghi ba bàn.", "The team scored three goals.",
+        "vie_Latn", "eng_Latn", entities, explicit_glossary_sources=set(),
+    )
+    # Explicit glossary entries remain strict even when source == target.
+    explicit_entities = [("ZXQTLGLOSSARY0Q", "Mê Kông", "Mê Kông")]
+    assert "missing_glossary_term" in service._translation_quality_issues(
+        "Đội Mê Kông ghi ba bàn.", "The Mekong team scored three goals.",
+        "vie_Latn", "eng_Latn", explicit_entities, explicit_glossary_sources={"mê kông"},
+    )
+
+
+def test_eligible_rerank_indices_skips_unwinnable_candidates():
+    # Shorter or much lower forward score candidates cannot win -> contenders empty.
+    baseline, contenders = eligible_rerank_indices(
+        ["The second truck arrived safely.", "The truck arrived.", "The second truck arrived safely!"],
+        [-0.20, -0.25, -0.22],
+        [(False,), (False,), (False,)],
+    )
+    assert baseline == 0
+    assert contenders == []
+
+    # Longer candidate within 0.3 forward margin is eligible.
+    baseline, contenders = eligible_rerank_indices(
+        ["The second truck arrived safely.", "The second truck arrived at the warehouse safely."],
+        [-0.27, -0.30],
+        [(False,), (False,)],
+    )
+    assert baseline == 0
+    assert contenders == [1]
+
+
+def test_quoted_glossary_restoration_strips_synthetic_quotes():
+    protected = [("ZXQTLGLOSSARY0Q", "An Nhiên", "An Nhiên"),
+                 ("ZXQTLGLOSSARY1Q", "Vườn Cau", "Vườn Cau")]
+    restored = service._restore_glossary_entities(
+        'The "ZXQTLGLOSSARY0Q" store is near Hotel “ZXQTLGLOSSARY1Q”.',
+        protected, strip_quotes=True,
+    )
+    assert restored == "The An Nhiên store is near Hotel Vườn Cau."
+
+
+def test_selective_sentence_retry_only_retranslates_failing_segment():
+    calls = []
+    def fake_candidate(text, *args, **kwargs):
+        calls.append((text, kwargs.get("mask_terms", False)))
+        if not kwargs.get("mask_terms", False):
+            return (
+                "The Nature Shop offers a discount. The inspector confirmed it.",
+                [("ZXQTLGLOSSARY0Q", "An Nhiên", "An Nhiên")],
+            )
+        return ("An Nhiên store offers a discount.", [("ZXQTLGLOSSARY0Q", "An Nhiên", "An Nhiên")])
+
+    with patch.object(service, "_translate_nllb_candidate", side_effect=fake_candidate):
+        result, warnings, retried = service._translate_nllb_with_quality(
+            "Cửa hàng An Nhiên giảm giá. Người kiểm tra đã xác nhận.",
+            "vie_Latn", "eng_Latn", [],
+        )
+    assert retried is True
+    assert warnings == []
+    assert result == "An Nhiên store offers a discount. The inspector confirmed it."
+    # Only the failing first sentence was sent for retry, not the clean second sentence.
+    assert calls[1] == ("Cửa hàng An Nhiên giảm giá.", True)

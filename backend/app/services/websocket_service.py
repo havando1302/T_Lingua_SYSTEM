@@ -71,7 +71,7 @@ async def websocket_receiver(websocket: WebSocket):
             # PUSH QUEUE
             # ==========================================
 
-            await queues.STT_QUEUE.put({
+            await queues.GLOBAL_STT_QUEUE.put({
 
                 "websocket": websocket,
 

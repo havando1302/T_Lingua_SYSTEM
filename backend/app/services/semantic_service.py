@@ -1,10 +1,17 @@
 import os
 import re
+import threading
+from collections import OrderedDict
 from difflib import SequenceMatcher
 from typing import Iterable
 
+from app.services.translation_cache import GLOBAL_TRANSLATION_CACHE
 from app.utils.dictionary import refine_text_rule_based
 from app.utils.translation_safety import has_internal_placeholder, is_glossary_term
+
+_GLOSSARY_CACHE_LOCK = threading.Lock()
+_GLOSSARY_CACHE: OrderedDict[tuple, list[dict[str, str | None]]] = OrderedDict()
+_GLOSSARY_CACHE_MAX = 256
 
 
 def _build_prompt(text: str, context: str) -> str:
@@ -27,12 +34,23 @@ def get_runtime_glossary(
 
     source = tm.normalize_lang_code(source_lang)
     target = tm.normalize_lang_code(target_lang)
+    repository = tm.get_tm_repository()
+    # Key by owner + language pair + cache version snapshot + repository identity
+    # so any TM mutation or test repository swap invalidates automatically.
+    cache_owner = client_id or "global:approved"
+    version_snapshot = GLOBAL_TRANSLATION_CACHE.get_version_snapshot(cache_owner)
+    cache_key = (cache_owner, source, target, version_snapshot, id(repository), tm._TM_FILE)
+    with _GLOSSARY_CACHE_LOCK:
+        cached = _GLOSSARY_CACHE.get(cache_key)
+        if cached is not None:
+            _GLOSSARY_CACHE.move_to_end(cache_key)
+            return cached
+
     owners = ["global:approved"]
     if client_id and client_id != "global:approved":
         owners.append(client_id)
     result: list[dict[str, str | None]] = []
     seen: set[str] = set()
-    repository = tm.get_tm_repository()
     for owner in owners:
         for row in repository.get_entries(owner):
             row_source = tm.normalize_lang_code(row.get("source_lang"))
@@ -47,6 +65,14 @@ def get_runtime_glossary(
                 continue
             seen.add(key)
             result.append(row)
+
+    # Re-verify snapshot before publishing so an in-flight dictionary edit wins.
+    if GLOBAL_TRANSLATION_CACHE.get_version_snapshot(cache_owner) == version_snapshot:
+        with _GLOSSARY_CACHE_LOCK:
+            _GLOSSARY_CACHE[cache_key] = result
+            _GLOSSARY_CACHE.move_to_end(cache_key)
+            while len(_GLOSSARY_CACHE) > _GLOSSARY_CACHE_MAX:
+                _GLOSSARY_CACHE.popitem(last=False)
     return result
 
 

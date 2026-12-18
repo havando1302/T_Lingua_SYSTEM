@@ -75,7 +75,7 @@ def sweep_audio(db: Session) -> dict:
     removed = 0
     for asset in db.query(AudioAsset).filter(AudioAsset.expires_at <= datetime.utcnow()).all():
         try:
-            audio_path(asset.file_name).unlink(missing_ok=True)
+            audio_path(str(asset.file_name)).unlink(missing_ok=True)
         except (OSError, HTTPException):
             continue  # Retry while a Windows player holds the file.
         db.delete(asset)

@@ -8,7 +8,7 @@ Thay vì load model ở module-level (khi import), ModelManager cho phép:
   4. Khi chuyển môi trường (Local → Colab → VPS), chỉ cần đổi config.
 """
 import time
-from typing import Optional
+from typing import Any, Optional, cast
 
 import torch
 
@@ -217,20 +217,20 @@ class ModelManager:
         self._tts_dtype = str(tts_dtype).removeprefix("torch.")
         self._tts_model_eng = s.TTS_MODEL_ENG
         self._tts_model_vie = s.TTS_MODEL_VIE
-        self.tts_model_eng = load_cached_first(
+        self.tts_model_eng = cast(Any, load_cached_first(
             VitsModel,
             s.TTS_MODEL_ENG, revision=s.TTS_MODEL_ENG_REVISION,
             dtype=tts_dtype,
-        ).to(tts_device).eval()
+        )).to(tts_device).eval()
         self.tts_tokenizer_eng = load_cached_first(
             VitsTokenizer,
             s.TTS_MODEL_ENG, revision=s.TTS_MODEL_ENG_REVISION,
         )
-        self.tts_model_vie = load_cached_first(
+        self.tts_model_vie = cast(Any, load_cached_first(
             VitsModel,
             s.TTS_MODEL_VIE, revision=s.TTS_MODEL_VIE_REVISION,
             dtype=tts_dtype,
-        ).to(tts_device).eval()
+        )).to(tts_device).eval()
         self.tts_tokenizer_vie = load_cached_first(
             VitsTokenizer,
             s.TTS_MODEL_VIE, revision=s.TTS_MODEL_VIE_REVISION,
@@ -306,7 +306,7 @@ class ModelManager:
                     self.nllb_tokenizer.src_lang = source_lang
                     nllb_inputs = self.nllb_tokenizer(sample, return_tensors="pt").to(self._device)
                     with torch.inference_mode():
-                        self.nllb_model.generate(
+                        cast(Any, self.nllb_model).generate(
                             **nllb_inputs,
                             forced_bos_token_id=self.nllb_tokenizer.convert_tokens_to_ids(target_lang),
                             max_new_tokens=24,

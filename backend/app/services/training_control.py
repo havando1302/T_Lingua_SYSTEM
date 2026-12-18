@@ -253,7 +253,7 @@ def create_qa_snapshot(db: Session, dataset: TrainingDataset, *, domain: str | N
     with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_STORED) as archive:
         for review, log in rows:
             asset = assets.get(log.id)
-            if not eligible_for_whisper(review, asset):
+            if asset is None or not eligible_for_whisper(review, asset):
                 continue
             archive_name = f"audio/{asset.file_name}"
             archive.write(training_audio_path(asset.file_name), archive_name)
