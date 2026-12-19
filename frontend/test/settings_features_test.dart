@@ -60,6 +60,8 @@ class _FakeAudioCapture implements AudioCapture {
 
 class _FakeWebSocket extends RealtimeWebSocketService {
   final events = StreamController<dynamic>.broadcast();
+  final configs = <Map<String, dynamic>>[];
+  final startedTurns = <Map<String, dynamic>>[];
   bool connected = true;
 
   @override
@@ -69,7 +71,9 @@ class _FakeWebSocket extends RealtimeWebSocketService {
   Stream<dynamic> get stream => events.stream;
 
   @override
-  void setConfigPayload(Map<String, dynamic> payload) {}
+  void setConfigPayload(Map<String, dynamic> payload) {
+    configs.add(Map.of(payload));
+  }
 
   @override
   Future<void> connect(String url) async => connected = true;
@@ -80,7 +84,18 @@ class _FakeWebSocket extends RealtimeWebSocketService {
     required String speaker,
     required String sourceLang,
     required String targetLang,
-  }) {}
+    String? voiceSpeed,
+    String? voiceGender,
+  }) {
+    startedTurns.add({
+      'turn_id': turnId,
+      'speaker': speaker,
+      'source_lang': sourceLang,
+      'target_lang': targetLang,
+      'voice_speed': voiceSpeed,
+      'voice_gender': voiceGender,
+    });
+  }
 
   @override
   void cancelTurn({required String turnId}) {}
@@ -182,7 +197,12 @@ void main() {
     );
 
     await SettingsController.instance.setVoiceSpeed('Fast');
+    await SettingsController.instance.setVoiceGender('Male');
     await logic.startRecording();
+    expect(websocket.configs.last['voice_speed'], 'fast');
+    expect(websocket.configs.last['voice_gender'], 'male');
+    expect(websocket.startedTurns.last['voice_speed'], 'fast');
+    expect(websocket.startedTurns.last['voice_gender'], 'male');
     final turnId = logic.activeTurnId!;
     websocket.events.add(
       jsonEncode({
@@ -194,6 +214,20 @@ void main() {
     await _flushAsync();
     expect(playback.rates.last, 1.25);
 
+    // Server-synthesized speed plays at 1.0x live without double-speeding.
+    websocket.events.add(
+      jsonEncode({
+        'type': 'audio_chunk',
+        'turn_id': turnId,
+        'voice_speed': 'fast',
+        'voice_gender': 'male',
+        'audio_data': base64Encode(<int>[4, 5, 6]),
+      }),
+    );
+    playback.completions.add(null);
+    await _flushAsync();
+    expect(playback.rates.last, 1.0);
+
     websocket.events.add(
       jsonEncode({'type': 'turn_complete', 'turn_id': turnId}),
     );
@@ -202,7 +236,8 @@ void main() {
     await SettingsController.instance.setVoiceSpeed('Slow');
     expect(await logic.playLastAudio(), isTrue);
     await _flushAsync();
-    expect(playback.rates.last, 0.8);
+    // Relative ratio: Slow (0.8) / Fast (1.25) = 0.64 -> clamped to 0.65.
+    expect(playback.rates.last, 0.65);
 
     await logic.cancelRecording();
     logic.dispose();
@@ -277,7 +312,10 @@ void main() {
 
       await tester.tap(find.text('Giới tính giọng nói'));
       await tester.pumpAndSettle();
-      expect(find.byType(BottomSheet), findsNothing);
+      await tester.tap(find.text('Nam').last);
+      await tester.pumpAndSettle();
+      expect(SettingsController.instance.voiceGender, 'Male');
+
       await tester.tap(find.text('Chế độ AI'));
       await tester.pumpAndSettle();
       expect(find.byType(BottomSheet), findsNothing);

@@ -41,6 +41,7 @@ class TranslationLogic extends ChangeNotifier {
   String? _errorMessage;
   Timer? _errorTimer;
   String? activeTurnId;
+  String? _lastTurnSynthesizedSpeed;
 
   String? get errorMessage => _errorMessage;
   set errorMessage(String? value) {
@@ -93,7 +94,21 @@ class TranslationLogic extends ChangeNotifier {
 
   void _onSettingsChanged() {
     // UI preferences and playback speed never overwrite the selected direction.
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    if (_ws.isConnected) {
+      _ws.setConfigPayload({
+        'type': 'config',
+        'sample_rate': audioSampleRate,
+        'channels': audioChannels,
+        'sample_width': audioSampleWidth,
+        'source_lang': currentSourceLang,
+        'target_lang': currentTargetLang,
+        'voice_speed': SettingsController.instance.voiceSpeedApiValue,
+        'voice_gender': SettingsController.instance.voiceGenderApiValue,
+        'protocol_version': 2,
+      });
+    }
+    notifyListeners();
   }
 
   void _onMicChanged() {
@@ -224,11 +239,14 @@ class TranslationLogic extends ChangeNotifier {
         notifyListeners();
 
         // Protocol v2: signal start of turn with immutable turn metadata
+        _lastTurnSynthesizedSpeed = null;
         _ws.startTurn(
           turnId: turnId,
           speaker: isMeSpeaking ? 'me' : 'partner',
           sourceLang: currentSourceLang,
           targetLang: currentTargetLang,
+          voiceSpeed: SettingsController.instance.voiceSpeedApiValue,
+          voiceGender: SettingsController.instance.voiceGenderApiValue,
         );
 
         _audioSub = stream.listen(
@@ -323,6 +341,8 @@ class TranslationLogic extends ChangeNotifier {
       'sample_width': audioSampleWidth,
       'source_lang': currentSourceLang,
       'target_lang': currentTargetLang,
+      'voice_speed': SettingsController.instance.voiceSpeedApiValue,
+      'voice_gender': SettingsController.instance.voiceGenderApiValue,
       'protocol_version': 2,
     };
 
@@ -468,12 +488,18 @@ class TranslationLogic extends ChangeNotifier {
           return;
         }
 
-        final speedStr = SettingsController.instance.voiceSpeed;
-        double rate = 1.0;
-        if (speedStr == 'Slow') {
-          rate = 0.8;
-        } else if (speedStr == 'Fast') {
-          rate = 1.25;
+        final serverSpeed = data['voice_speed'] as String?;
+        final double rate;
+        if (serverSpeed != null && serverSpeed.isNotEmpty) {
+          // Backend already synthesized speech at serverSpeed via VITS speaking_rate.
+          // Apply only a relative ratio if the user changed speed mid-turn.
+          _lastTurnSynthesizedSpeed = serverSpeed;
+          final targetRate = SettingsController.instance.voicePlaybackRate;
+          final baseRate = SettingsController.playbackRateForSpeed(serverSpeed);
+          rate = (targetRate / baseRate).clamp(0.65, 1.5);
+        } else {
+          _lastTurnSynthesizedSpeed = null;
+          rate = SettingsController.instance.voicePlaybackRate;
         }
 
         // Isolated playback queue: chunks from cancelled turns are rejected
@@ -490,13 +516,15 @@ class TranslationLogic extends ChangeNotifier {
     }
   }
 
-  Future<bool> playLastAudio() => _player.replayLastTurn(
-    rate: switch (SettingsController.instance.voiceSpeed) {
-      'Slow' => 0.8,
-      'Fast' => 1.25,
-      _ => 1.0,
-    },
-  );
+  Future<bool> playLastAudio() {
+    final targetRate = SettingsController.instance.voicePlaybackRate;
+    final synthSpeed = _lastTurnSynthesizedSpeed;
+    final rate = synthSpeed != null
+        ? (targetRate / SettingsController.playbackRateForSpeed(synthSpeed))
+              .clamp(0.65, 1.5)
+        : targetRate;
+    return _player.replayLastTurn(rate: rate);
+  }
 
   Future<void> copyTranslation() async {
     if (messages.isEmpty || messages.last.translation.isEmpty) {

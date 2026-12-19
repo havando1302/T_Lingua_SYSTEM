@@ -13,12 +13,14 @@ from app.services.pipeline_metrics import persist_pipeline_metric
 
 
 def run_pipeline(audio_path: str, *, client_id: str, output_path: str | None = None,
-                 source_lang: str = "vi", target_lang: str = TARGET_LANG, use_cache: bool = True):
+                 source_lang: str = "vi", target_lang: str = TARGET_LANG, use_cache: bool = True,
+                 voice_speed: str = "normal", voice_gender: str = "female"):
     metric_id = uuid.uuid4().hex
     GLOBAL_TELEMETRY.start_turn(metric_id, client_id, source_lang=source_lang, target_lang=target_lang)
     try:
         result = _run_pipeline(audio_path, client_id=client_id, output_path=output_path,
-                               source_lang=source_lang, target_lang=target_lang, use_cache=use_cache, metric_id=metric_id)
+                               source_lang=source_lang, target_lang=target_lang, use_cache=use_cache,
+                               metric_id=metric_id, voice_speed=voice_speed, voice_gender=voice_gender)
         metric = GLOBAL_TELEMETRY.complete_turn(metric_id)
         persist_pipeline_metric(metric, status="success")
         return result
@@ -30,7 +32,8 @@ def run_pipeline(audio_path: str, *, client_id: str, output_path: str | None = N
 
 
 def _run_pipeline(audio_path: str, *, client_id: str, output_path: str | None,
-                  source_lang: str, target_lang: str, use_cache: bool, metric_id: str):
+                  source_lang: str, target_lang: str, use_cache: bool, metric_id: str,
+                  voice_speed: str = "normal", voice_gender: str = "female"):
 
     total_start = time.time()
 
@@ -79,7 +82,9 @@ def _run_pipeline(audio_path: str, *, client_id: str, output_path: str | None,
     tts_result = generate_speech(
         translated_text,
         output_path,
-        target_lang=target_lang
+        target_lang=target_lang,
+        voice_speed=voice_speed,
+        voice_gender=voice_gender,
     )
     GLOBAL_TELEMETRY.record_stage(metric_id, "tts_chunk_0")
     GLOBAL_TELEMETRY.record_stage(metric_id, "tts_done")

@@ -215,6 +215,33 @@ class TranslationQualityTests(unittest.TestCase):
         cols = {c.name for c in table.columns}
         self.assertTrue({"owner_id", "source_lang", "target_lang", "source_text_normalized"}.issubset(cols))
 
+    def test_tts_voice_speed_and_gender_controls(self):
+        from app.services import tts_service
+
+        self.assertEqual(tts_service.normalize_voice_speed("Slow"), "slow")
+        self.assertEqual(tts_service.normalize_voice_speed("FAST"), "fast")
+        self.assertEqual(tts_service.normalize_voice_speed(None), "normal")
+        self.assertLess(tts_service.resolve_speaking_rate("slow"), tts_service.resolve_speaking_rate("normal"))
+        self.assertGreater(tts_service.resolve_speaking_rate("fast"), tts_service.resolve_speaking_rate("normal"))
+
+        self.assertEqual(tts_service.normalize_voice_gender("Male"), "male")
+        self.assertEqual(tts_service.normalize_voice_gender("FEMALE"), "female")
+        self.assertEqual(tts_service.normalize_voice_gender(None), "female")
+
+        with self.assertRaises(ValueError):
+            tts_service.normalize_voice_speed("turbo")
+        with self.assertRaises(ValueError):
+            tts_service.normalize_voice_gender("robot")
+
+        # Pitch shift returns finite float32 audio with bounded amplitude.
+        sr = 16000
+        t = np.arange(sr, dtype=np.float32) / sr
+        tone = (0.3 * np.sin(2 * np.pi * 150.0 * t)).astype(np.float32)
+        shifted = tts_service._apply_voice_gender(tone, sr, "vie_Latn", "female")
+        self.assertEqual(shifted.dtype, np.float32)
+        self.assertTrue(np.isfinite(shifted).all())
+        self.assertLessEqual(float(np.max(np.abs(shifted))), 0.981)
+
 
 if __name__ == "__main__":
     unittest.main()

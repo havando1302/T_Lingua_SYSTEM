@@ -21,6 +21,23 @@ class SettingsController extends ChangeNotifier {
   String get voiceGender => _voiceGender;
   String get language => _language;
 
+  String get voiceSpeedApiValue => switch (_voiceSpeed.toLowerCase()) {
+    'slow' => 'slow',
+    'fast' => 'fast',
+    _ => 'normal',
+  };
+
+  String get voiceGenderApiValue =>
+      _voiceGender.toLowerCase() == 'male' ? 'male' : 'female';
+
+  double get voicePlaybackRate => playbackRateForSpeed(_voiceSpeed);
+
+  static double playbackRateForSpeed(String speed) => switch (speed.toLowerCase()) {
+    'slow' => 0.8,
+    'fast' => 1.25,
+    _ => 1.0,
+  };
+
   void init() {
     _box = Hive.box<String>('settings');
     loadSettings();
@@ -42,6 +59,7 @@ class SettingsController extends ChangeNotifier {
   }
 
   Future<void> setVoiceSpeed(String value, {bool persist = true}) async {
+    if (value != 'Slow' && value != 'Normal' && value != 'Fast') return;
     final previous = _voiceSpeed;
     _voiceSpeed = value;
     notifyListeners();
@@ -86,10 +104,19 @@ class SettingsController extends ChangeNotifier {
     }
   }
 
-  Future<void> setVoiceGender(String value) async {
+  Future<void> setVoiceGender(String value, {bool persist = true}) async {
+    if (value != 'Male' && value != 'Female') return;
+    final previous = _voiceGender;
     _voiceGender = value;
-    await _box.put('voice_gender', value);
     notifyListeners();
+    if (!persist) return;
+    try {
+      await _box.put('voice_gender', value);
+    } catch (_) {
+      _voiceGender = previous;
+      notifyListeners();
+      rethrow;
+    }
   }
 
   Future<void> setLanguage(String value, {bool persist = true}) async {

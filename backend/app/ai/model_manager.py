@@ -320,6 +320,11 @@ class ModelManager:
                         inputs = tokenizer(sample, return_tensors="pt").to(model.device)
                         model(**inputs, speaking_rate=0.85,
                               noise_scale=0.667, noise_scale_dp=0.8).waveform
+                try:
+                    import librosa
+                    librosa.effects.pitch_shift(np.zeros(4000, dtype=np.float32), sr=16000, n_steps=3.5, n_fft=1024)
+                except Exception:
+                    pass
                 torch.cuda.synchronize()
                 print(f"OK ({time.perf_counter() - t0:.1f}s)")
             except Exception as error:

@@ -69,7 +69,14 @@ async def tts_worker(worker_id: int = 0):
                 chunks = [text]
 
             target_lang = turn.target_lang if turn else getattr(session, "target_lang", "eng_Latn")
-            logger.info("tts_start language=%s chunks=%d chars=%d", target_lang, len(chunks), len(text))
+            voice_speed = getattr(turn, "voice_speed", None) if turn else None
+            voice_speed = voice_speed or getattr(session, "voice_speed", "normal")
+            voice_gender = getattr(turn, "voice_gender", None) if turn else None
+            voice_gender = voice_gender or getattr(session, "voice_gender", "female")
+            logger.info(
+                "tts_start language=%s chunks=%d chars=%d speed=%s gender=%s",
+                target_lang, len(chunks), len(text), voice_speed, voice_gender,
+            )
             GLOBAL_TELEMETRY.record_stage(metric_id, "tts_start")
 
             for idx, chunk_text in enumerate(chunks):
@@ -83,6 +90,8 @@ async def tts_worker(worker_id: int = 0):
                         generate_speech_bytes,
                         chunk_text,
                         target_lang,
+                        voice_speed,
+                        voice_gender,
                     )
 
                 # Cancellation can arrive while the model runs in its thread.
@@ -112,6 +121,8 @@ async def tts_worker(worker_id: int = 0):
                     "total": len(chunks),
                     "turn_id": turn.turn_id if turn else None,
                     "message_id": msg_id,
+                    "voice_speed": voice_speed,
+                    "voice_gender": voice_gender,
                     "audio_data": audio_b64,
                 }
                 if hasattr(session, "send_message"):

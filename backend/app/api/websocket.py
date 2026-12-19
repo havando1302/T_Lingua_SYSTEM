@@ -65,6 +65,28 @@ def _resolve_target_lang(code: str) -> str:
     return {"vi": "vie_Latn", "en": "eng_Latn"}[_LANGUAGE_MAP[code]]
 
 
+def _resolve_voice_speed(value: Any) -> str:
+    if value is None:
+        return "normal"
+    if not isinstance(value, str):
+        raise ValueError("Unsupported voice_speed")
+    cleaned = value.strip().lower()
+    if cleaned not in {"slow", "normal", "fast"}:
+        raise ValueError("Unsupported voice_speed")
+    return cleaned
+
+
+def _resolve_voice_gender(value: Any) -> str:
+    if value is None:
+        return "female"
+    if not isinstance(value, str):
+        raise ValueError("Unsupported voice_gender")
+    cleaned = value.strip().lower()
+    if cleaned not in {"male", "female"}:
+        raise ValueError("Unsupported voice_gender")
+    return cleaned
+
+
 def _authenticate(token: str | None) -> Principal:
     with SessionLocal() as db:
         principal = authenticate_token(token, db)
@@ -177,6 +199,8 @@ async def _create_session(
     session.source_lang = _resolve_source_lang(payload.get("source_lang", "vi"))
     session.target_lang = _resolve_target_lang(payload.get("target_lang", "eng_Latn"))
     session.speaker = payload.get("speaker", "me")
+    session.voice_speed = _resolve_voice_speed(payload.get("voice_speed"))
+    session.voice_gender = _resolve_voice_gender(payload.get("voice_gender"))
     session.protocol_version = payload.get("protocol_version", 2)
     if hasattr(session, "start_sender"):
         session.start_sender()
@@ -213,21 +237,33 @@ def _update_config(session: Any, principal: Principal, msg: dict[str, Any]) -> N
         raise ValueError("Identity cannot be changed mid-session")
     source = _resolve_source_lang(msg["source_lang"]) if "source_lang" in msg else None
     target = _resolve_target_lang(msg["target_lang"]) if "target_lang" in msg else None
-    session.update_pending_config(source_lang=source, target_lang=target, speaker=msg.get("speaker"))
+    voice_speed = _resolve_voice_speed(msg["voice_speed"]) if "voice_speed" in msg else None
+    voice_gender = _resolve_voice_gender(msg["voice_gender"]) if "voice_gender" in msg else None
+    session.update_pending_config(
+        source_lang=source,
+        target_lang=target,
+        speaker=msg.get("speaker"),
+        voice_speed=voice_speed,
+        voice_gender=voice_gender,
+    )
 
 
 async def _start_turn(websocket: WebSocket, session: Any, msg: dict) -> None:
     source = _resolve_source_lang(msg["source_lang"]) if "source_lang" in msg else None
     target = _resolve_target_lang(msg["target_lang"]) if "target_lang" in msg else None
+    voice_speed = _resolve_voice_speed(msg["voice_speed"]) if "voice_speed" in msg else None
+    voice_gender = _resolve_voice_gender(msg["voice_gender"]) if "voice_gender" in msg else None
     if hasattr(session, "start_new_turn"):
         turn = session.start_new_turn(
             turn_id=msg.get("turn_id"), speaker=msg.get("speaker"),
             source_lang=source, target_lang=target,
+            voice_speed=voice_speed, voice_gender=voice_gender,
         )
         payload = {
             "type": "turn_started", "turn_id": turn.turn_id, "turn_index": turn.turn_index,
             "speaker": turn.speaker, "source_lang": turn.source_lang,
             "target_lang": turn.target_lang,
+            "voice_speed": turn.voice_speed, "voice_gender": turn.voice_gender,
         }
     else:
         payload = {"type": "turn_started", "turn_id": msg.get("turn_id")}

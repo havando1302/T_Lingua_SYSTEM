@@ -34,6 +34,15 @@ class SettingsScreen extends StatelessWidget {
           }
         }
 
+        String getGenderLabel(String gender) {
+          switch (gender) {
+            case 'Male':
+              return tr('male');
+            default:
+              return tr('female');
+          }
+        }
+
         String getLanguageLabel(String lang) {
           switch (lang) {
             case 'en':
@@ -81,7 +90,21 @@ class SettingsScreen extends StatelessWidget {
                   ),
                 ),
               ),
-              _buildSettingItem(tr('voice_gender'), tr('voice_unavailable')),
+              _buildSettingItem(
+                tr('voice_gender'),
+                getGenderLabel(settings.voiceGender),
+                onTap: () => _showSelectionBottomSheet<String>(
+                  context: context,
+                  title: tr('voice_gender'),
+                  options: ['Female', 'Male'],
+                  selectedValue: settings.voiceGender,
+                  optionLabel: getGenderLabel,
+                  onSelected: (val) => _update(
+                    context,
+                    () => settings.setVoiceGender(val, persist: persistSettings),
+                  ),
+                ),
+              ),
               _buildSettingItem(
                 tr('default_language'),
                 getLanguageLabel(settings.language),

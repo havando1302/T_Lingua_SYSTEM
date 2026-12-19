@@ -36,6 +36,8 @@ class RealtimeSession:
     source_lang: str = "vi"
     target_lang: str = "eng_Latn"
     speaker: str = "me"
+    voice_speed: str = "normal"
+    voice_gender: str = "female"
     protocol_version: int = 2
 
     # Turn management
@@ -48,6 +50,8 @@ class RealtimeSession:
     pending_source_lang: str = "vi"
     pending_target_lang: str = "eng_Latn"
     pending_speaker: str = "me"
+    pending_voice_speed: str = "normal"
+    pending_voice_gender: str = "female"
     config_version: int = 1
 
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -60,6 +64,8 @@ class RealtimeSession:
         self.pending_source_lang = self.source_lang
         self.pending_target_lang = self.target_lang
         self.pending_speaker = self.speaker
+        self.pending_voice_speed = self.voice_speed
+        self.pending_voice_gender = self.voice_gender
         if self.vad_stream is None:
             self.vad_stream = WebRtcVadStream(
                 sample_rate=self.sample_rate,
@@ -110,6 +116,8 @@ class RealtimeSession:
         speaker: str | None = None,
         source_lang: str | None = None,
         target_lang: str | None = None,
+        voice_speed: str | None = None,
+        voice_gender: str | None = None,
     ) -> TurnMetadata:
         if turn_id is not None and (not isinstance(turn_id, str) or not turn_id.strip() or len(turn_id) > 128):
             raise ValueError("Invalid turn identifier")
@@ -120,6 +128,7 @@ class RealtimeSession:
         if self.turn_counter == 0:
             # Also supports callers that set the handshake fields after construction.
             self.pending_source_lang, self.pending_target_lang, self.pending_speaker = self.source_lang, self.target_lang, self.speaker
+            self.pending_voice_speed, self.pending_voice_gender = self.voice_speed, self.voice_gender
         if self.current_turn and self.current_turn.status == TurnStatus.RECORDING.value:
             self.cancel_active_turn(self.current_turn.turn_id)
         while len(self.active_turns) >= 128:
@@ -134,6 +143,8 @@ class RealtimeSession:
             speaker=speaker or self.pending_speaker,
             source_lang=source_lang or self.pending_source_lang,
             target_lang=target_lang or self.pending_target_lang,
+            voice_speed=voice_speed or self.pending_voice_speed,
+            voice_gender=voice_gender or self.pending_voice_gender,
             config_version=self.config_version,
         )
         self.current_turn = turn
@@ -175,9 +186,15 @@ class RealtimeSession:
         source_lang: str | None = None,
         target_lang: str | None = None,
         speaker: str | None = None,
+        voice_speed: str | None = None,
+        voice_gender: str | None = None,
     ):
         if speaker is not None and speaker not in {"me", "partner", "user", "agent"}:
             raise ValueError("Unsupported speaker")
+        if voice_speed is not None and voice_speed not in {"slow", "normal", "fast"}:
+            raise ValueError("Unsupported voice_speed")
+        if voice_gender is not None and voice_gender not in {"male", "female"}:
+            raise ValueError("Unsupported voice_gender")
         if source_lang:
             self.pending_source_lang = source_lang
             self.source_lang = source_lang
@@ -187,4 +204,10 @@ class RealtimeSession:
         if speaker:
             self.pending_speaker = speaker
             self.speaker = speaker
+        if voice_speed:
+            self.pending_voice_speed = voice_speed
+            self.voice_speed = voice_speed
+        if voice_gender:
+            self.pending_voice_gender = voice_gender
+            self.voice_gender = voice_gender
         self.config_version += 1

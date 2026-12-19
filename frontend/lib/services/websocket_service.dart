@@ -181,6 +181,8 @@ class RealtimeWebSocketService {
     if (config.containsKey('source_lang')) dynamicConfig['source_lang'] = config['source_lang'];
     if (config.containsKey('target_lang')) dynamicConfig['target_lang'] = config['target_lang'];
     if (config.containsKey('speaker')) dynamicConfig['speaker'] = config['speaker'];
+    if (config.containsKey('voice_speed')) dynamicConfig['voice_speed'] = config['voice_speed'];
+    if (config.containsKey('voice_gender')) dynamicConfig['voice_gender'] = config['voice_gender'];
     _channel!.sink.add(jsonEncode(dynamicConfig));
   }
 
@@ -197,14 +199,19 @@ class RealtimeWebSocketService {
     required String speaker,
     required String sourceLang,
     required String targetLang,
+    String? voiceSpeed,
+    String? voiceGender,
   }) {
-    sendJson({
+    final payload = <String, dynamic>{
       'type': 'start_turn',
       'turn_id': turnId,
       'speaker': speaker,
       'source_lang': sourceLang,
       'target_lang': targetLang,
-    });
+    };
+    if (voiceSpeed != null) payload['voice_speed'] = voiceSpeed;
+    if (voiceGender != null) payload['voice_gender'] = voiceGender;
+    sendJson(payload);
   }
 
   void endTurn({required String turnId}) {

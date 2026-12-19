@@ -83,6 +83,8 @@ class _FakeWebSocketService extends RealtimeWebSocketService {
     required String speaker,
     required String sourceLang,
     required String targetLang,
+    String? voiceSpeed,
+    String? voiceGender,
   }) {
     startedTurns.add(turnId);
   }

@@ -99,6 +99,8 @@ def translate_text_api(payload: TranslateTextRequest, principal: Principal = Dep
 @router.post("/translate")
 async def translate_audio(file: UploadFile = File(...), source_lang: Language = Form("vi"),
                           target_lang: Language = Form("en"),
+                          voice_speed: Literal["slow", "normal", "fast"] = Form("normal"),
+                          voice_gender: Literal["male", "female"] = Form("female"),
                           principal: Principal = Depends(require_scope("translate")), db: Session = Depends(get_db)):
     file_name = f"{uuid.uuid4().hex}.wav"
     temp_path = secure_directory(SECURE_TEMP_DIR) / file_name
@@ -124,7 +126,8 @@ async def translate_audio(file: UploadFile = File(...), source_lang: Language = 
         # The bounded threadpool keeps health checks and WebSocket ingress responsive.
         result = await run_in_threadpool(run_pipeline, str(temp_path), client_id=principal.owner_id,
                                         output_path=str(output_path), source_lang=_resolve_lang(source_lang),
-                                        target_lang=_resolve_lang(target_lang), use_cache=_cache_enabled(db))
+                                        target_lang=_resolve_lang(target_lang), use_cache=_cache_enabled(db),
+                                        voice_speed=voice_speed, voice_gender=voice_gender)
         asset = register_audio(db, file_name, principal.owner_id)
         registered = True
         result["audio_url"] = f"/audio/{file_name}"
