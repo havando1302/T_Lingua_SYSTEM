@@ -33,8 +33,8 @@ class SettingsController extends ChangeNotifier {
   double get voicePlaybackRate => playbackRateForSpeed(_voiceSpeed);
 
   static double playbackRateForSpeed(String speed) => switch (speed.toLowerCase()) {
-    'slow' => 0.8,
-    'fast' => 1.25,
+    'slow' => 0.74,
+    'fast' => 1.36,
     _ => 1.0,
   };
 
@@ -44,8 +44,12 @@ class SettingsController extends ChangeNotifier {
   }
 
   void loadSettings() {
-    _voiceSpeed = _box.get('voice_speed', defaultValue: 'Normal')!;
-    _voiceGender = _box.get('voice_gender', defaultValue: 'Female')!;
+    _voiceSpeed = _normalizeVoiceSpeed(
+      _box.get('voice_speed', defaultValue: 'Normal'),
+    );
+    _voiceGender = _normalizeVoiceGender(
+      _box.get('voice_gender', defaultValue: 'Female'),
+    );
     _language = _box.get('app_language', defaultValue: 'vi')!;
     _historyEnabled = _box.get('history_opt_in') == 'true';
     _historyRetentionDays =
@@ -57,6 +61,16 @@ class SettingsController extends ChangeNotifier {
     // Sync to AppLocalizations
     AppLocalizations.instance.init(_language);
   }
+
+  static String _normalizeVoiceSpeed(String? value) =>
+      switch (value?.trim().toLowerCase()) {
+        'slow' => 'Slow',
+        'fast' => 'Fast',
+        _ => 'Normal',
+      };
+
+  static String _normalizeVoiceGender(String? value) =>
+      value?.trim().toLowerCase() == 'male' ? 'Male' : 'Female';
 
   Future<void> setVoiceSpeed(String value, {bool persist = true}) async {
     if (value != 'Slow' && value != 'Normal' && value != 'Fast') return;

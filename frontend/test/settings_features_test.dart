@@ -212,7 +212,7 @@ void main() {
       }),
     );
     await _flushAsync();
-    expect(playback.rates.last, 1.25);
+    expect(playback.rates.last, 1.36);
 
     // Server-synthesized speed plays at 1.0x live without double-speeding.
     websocket.events.add(
@@ -236,7 +236,7 @@ void main() {
     await SettingsController.instance.setVoiceSpeed('Slow');
     expect(await logic.playLastAudio(), isTrue);
     await _flushAsync();
-    // Relative ratio: Slow (0.8) / Fast (1.25) = 0.64 -> clamped to 0.65.
+    // Relative ratio: Slow (0.74) / Fast (1.36) = 0.544 -> clamped to 0.65.
     expect(playback.rates.last, 0.65);
 
     await logic.cancelRecording();

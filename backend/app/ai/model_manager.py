@@ -321,8 +321,8 @@ class ModelManager:
                         model(**inputs, speaking_rate=0.85,
                               noise_scale=0.667, noise_scale_dp=0.8).waveform
                 try:
-                    import librosa
-                    librosa.effects.pitch_shift(np.zeros(4000, dtype=np.float32), sr=16000, n_steps=3.5, n_fft=1024)
+                    from app.services.tts_service import _apply_voice_gender
+                    _apply_voice_gender(np.zeros(4000, dtype=np.float32), 16000, "vie_Latn", "female")
                 except Exception:
                     pass
                 torch.cuda.synchronize()

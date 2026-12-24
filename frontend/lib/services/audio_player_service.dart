@@ -97,6 +97,9 @@ class AudioPlayerService {
     _schedule(() async {
       await _player.setPlaybackRate(rate);
       await _player.play(UrlSource(url));
+      if (rate != 1.0 && !_disposed) {
+        await _player.setPlaybackRate(rate);
+      }
     });
     await _commands;
   }
@@ -138,6 +141,10 @@ class AudioPlayerService {
       await _player.setPlaybackRate(chunk.rate);
       if (_disposed || generation != _generation) return;
       await _player.play(BytesSource(chunk.bytes));
+      // Android MediaPlayer ignores setRate() before playback starts.
+      if (chunk.rate != 1.0 && !_disposed && generation == _generation) {
+        await _player.setPlaybackRate(chunk.rate);
+      }
     });
   }
 

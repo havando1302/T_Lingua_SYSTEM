@@ -233,14 +233,22 @@ class TranslationQualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tts_service.normalize_voice_gender("robot")
 
-        # Pitch shift returns finite float32 audio with bounded amplitude.
+        # Formant-aware pitch shift returns finite float32 audio with bounded amplitude
+        # and shifts duration-preserved pitch clearly higher for female than male.
         sr = 16000
         t = np.arange(sr, dtype=np.float32) / sr
         tone = (0.3 * np.sin(2 * np.pi * 150.0 * t)).astype(np.float32)
-        shifted = tts_service._apply_voice_gender(tone, sr, "vie_Latn", "female")
-        self.assertEqual(shifted.dtype, np.float32)
-        self.assertTrue(np.isfinite(shifted).all())
-        self.assertLessEqual(float(np.max(np.abs(shifted))), 0.981)
+        shifted_female = tts_service._apply_voice_gender(tone, sr, "vie_Latn", "female")
+        shifted_male = tts_service._apply_voice_gender(tone, sr, "vie_Latn", "male")
+        self.assertEqual(shifted_female.dtype, np.float32)
+        self.assertEqual(len(shifted_female), len(tone))
+        self.assertTrue(np.isfinite(shifted_female).all())
+        self.assertTrue(np.isfinite(shifted_male).all())
+        self.assertLessEqual(float(np.max(np.abs(shifted_female))), 0.981)
+        # Zero-crossing rate confirms female pitch is noticeably higher than male pitch.
+        zcr_female = float(np.mean(np.abs(np.diff(np.signbit(shifted_female)))))
+        zcr_male = float(np.mean(np.abs(np.diff(np.signbit(shifted_male)))))
+        self.assertGreater(zcr_female, zcr_male * 1.5)
 
 
 if __name__ == "__main__":

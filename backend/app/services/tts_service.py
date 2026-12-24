@@ -12,6 +12,7 @@ import threading
 import torch
 import numpy as np
 import scipy.io.wavfile
+import scipy.signal
 from typing import Tuple, Any
 
 from app.core.config import OUTPUT_DIR, DEVICE
@@ -20,16 +21,16 @@ logger = logging.getLogger(__name__)
 _inference_lock = threading.RLock()
 
 _VOICE_SPEED_RATES = {
-    "slow": 0.72,
-    "normal": 0.85,
-    "fast": 1.12,
+    "slow": 0.68,
+    "normal": 0.92,
+    "fast": 1.25,
 }
-# Measured native F0:
-#   facebook/mms-tts-eng ~89 Hz (male)  -> male: 0.0 st, female: +5.5 st
-#   facebook/mms-tts-vie ~156 Hz (mid)  -> male: -3.0 st, female: +3.5 st
-_VOICE_GENDER_SEMITONES = {
-    "eng_Latn": {"male": 0.0, "female": 5.5},
-    "vie_Latn": {"male": -3.0, "female": 3.5},
+# Formant-aware (pitch_ratio, formant_ratio) calibrated on the real VITS models:
+#   facebook/mms-tts-eng (native male ~90-135 Hz)  -> male: (1.0, 1.0),  female: (1.85, 1.18) (~175-250 Hz)
+#   facebook/mms-tts-vie (native mid  ~90-160 Hz)  -> male: (0.76, 0.88), female: (1.60, 1.17) (~155-230 Hz)
+_VOICE_GENDER_PROFILES = {
+    "eng_Latn": {"male": (1.0, 1.0), "female": (1.85, 1.18)},
+    "vie_Latn": {"male": (0.76, 0.88), "female": (1.60, 1.17)},
 }
 
 
@@ -55,6 +56,79 @@ def resolve_speaking_rate(voice_speed: str | None) -> float:
     return _VOICE_SPEED_RATES[normalize_voice_speed(voice_speed)]
 
 
+def _formant_pitch_shift(
+    audio_data: np.ndarray,
+    sampling_rate: int,
+    pitch_ratio: float,
+    formant_ratio: float,
+) -> np.ndarray:
+    """Duration-preserving pitch and formant shift using pure NumPy/SciPy STFT phase vocoder.
+
+    Scales fundamental frequency (F0) by ``pitch_ratio`` and vocal-tract spectral
+    envelope by ``formant_ratio`` without changing speech duration or relying on
+    librosa/numba (fast and safe on both CPU and Google Colab).
+    """
+    x = np.asarray(audio_data, dtype=np.float32)
+    orig_len = len(x)
+    if orig_len < 512 or (abs(pitch_ratio - 1.0) < 1e-3 and abs(formant_ratio - 1.0) < 1e-3):
+        return x
+
+    n_fft = 1024
+    hop = 256
+    _, _, Zxx = scipy.signal.stft(x, fs=sampling_rate, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+    n_bins, n_frames = Zxx.shape
+    if n_frames < 2:
+        return x
+
+    stretch = float(pitch_ratio)
+    time_steps = np.arange(0, n_frames - 1, 1.0 / stretch, dtype=np.float64)
+    if len(time_steps) < 2:
+        return x
+
+    mag_all = np.abs(Zxx).astype(np.float64)
+    phase_all = np.angle(Zxx).astype(np.float64)
+    phase_acc = phase_all[:, 0].copy()
+    omega = 2.0 * np.pi * hop * np.arange(n_bins, dtype=np.float64) / n_fft
+
+    env_scale = float(formant_ratio) / float(pitch_ratio)
+    freq_idx = np.arange(n_bins, dtype=np.float64)
+    win = np.hanning(19)
+    win /= win.sum()
+    src_env_idx = np.clip(freq_idx / env_scale, 0.0, n_bins - 1.0)
+
+    out_frames = np.empty((n_bins, len(time_steps)), dtype=np.complex64)
+    for out_i, step in enumerate(time_steps):
+        idx = int(step)
+        frac = step - idx
+        mag = (1.0 - frac) * mag_all[:, idx] + frac * mag_all[:, idx + 1]
+        if abs(env_scale - 1.0) > 1e-3:
+            env = np.convolve(mag, win, mode="same") + 1e-8
+            warped_env = np.interp(src_env_idx, freq_idx, env, left=env[0], right=env[-1])
+            mag = mag * (warped_env / env)
+        out_frames[:, out_i] = (mag * np.exp(1j * phase_acc)).astype(np.complex64)
+        dphase = phase_all[:, idx + 1] - phase_all[:, idx] - omega
+        dphase -= 2.0 * np.pi * np.round(dphase / (2.0 * np.pi))
+        phase_acc += omega + dphase
+
+    _, stretched = scipy.signal.istft(out_frames, fs=sampling_rate, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+    x_new = np.interp(
+        np.linspace(0.0, len(stretched) - 1.0, orig_len, dtype=np.float64),
+        np.arange(len(stretched), dtype=np.float64),
+        stretched.astype(np.float64),
+    ).astype(np.float32)
+
+    if not np.isfinite(x_new).all():
+        return x
+    in_rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    out_rms = float(np.sqrt(np.mean(x_new * x_new)) + 1e-8)
+    if out_rms > 1e-6:
+        x_new = x_new * min(2.0, in_rms / out_rms)
+    peak = float(np.max(np.abs(x_new)))
+    if peak > 0.98:
+        x_new = x_new * (0.98 / peak)
+    return x_new.astype(np.float32, copy=False)
+
+
 def _apply_voice_gender(
     audio_data: np.ndarray,
     sampling_rate: int,
@@ -62,25 +136,14 @@ def _apply_voice_gender(
     voice_gender: str,
 ) -> np.ndarray:
     lang_key = "vie_Latn" if target_lang in {"vi", "vie_Latn"} else "eng_Latn"
-    semitones = _VOICE_GENDER_SEMITONES[lang_key].get(voice_gender, 0.0)
-    if abs(semitones) < 1e-3 or len(audio_data) < max(512, sampling_rate // 10):
+    pitch_ratio, formant_ratio = _VOICE_GENDER_PROFILES[lang_key].get(voice_gender, (1.0, 1.0))
+    if (abs(pitch_ratio - 1.0) < 1e-3 and abs(formant_ratio - 1.0) < 1e-3) or len(audio_data) < max(512, sampling_rate // 10):
         return audio_data
     try:
-        import librosa
-        shifted = librosa.effects.pitch_shift(
-            np.asarray(audio_data, dtype=np.float32),
-            sr=sampling_rate,
-            n_steps=semitones,
-            n_fft=1024,
-        )
-        if shifted.size > 0 and np.isfinite(shifted).all():
-            peak = float(np.max(np.abs(shifted)))
-            if peak > 0.98:
-                shifted = shifted * (0.98 / peak)
-            return shifted.astype(np.float32, copy=False)
-    except Exception as error:
-        logger.warning("tts_gender_pitch_shift_skipped error_type=%s", type(error).__name__)
-    return audio_data
+        return _formant_pitch_shift(audio_data, sampling_rate, pitch_ratio, formant_ratio)
+    except Exception:
+        logger.warning("tts_gender_pitch_shift_failed", exc_info=True)
+        return audio_data
 
 
 def _get_tts_model(target_lang: str) -> Tuple[Any, Any]:
